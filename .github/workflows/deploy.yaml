@@ -36,6 +36,6 @@ jobs:
           mkdir -p ~/.ssh && echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -H 138.2.90.143 >> ~/.ssh/known_hosts 2>/dev/null
-          ssh -i ~/.ssh/id_ed25519 deploy@138.2.90.143 'mkdir -p /tmp/cliproxyapi-compose'
-          scp -i ~/.ssh/id_ed25519 deploy/compose.yaml deploy@138.2.90.143:/tmp/cliproxyapi-compose/
-          ssh -i ~/.ssh/id_ed25519 deploy@138.2.90.143 'sudo -n /usr/local/bin/app-deploy cliproxyapi /tmp/cliproxyapi-compose'
+          ssh -i ~/.ssh/id_ed25519 deploy@138.2.90.143 'mkdir -p /tmp/cliproxy-compose'
+          scp -i ~/.ssh/id_ed25519 deploy/compose.yaml deploy@138.2.90.143:/tmp/cliproxy-compose/
+          ssh -i ~/.ssh/id_ed25519 deploy@138.2.90.143 'sudo -n /usr/local/bin/app-deploy cliproxy /tmp/cliproxy-compose'

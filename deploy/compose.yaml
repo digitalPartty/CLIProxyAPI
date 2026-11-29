@@ -1,0 +1,12 @@
+services:
+  cli-proxy-api:
+    image: ghcr.io/digitalpartty/cliproxyapi:latest
+    container_name: cli-proxy-api
+    ports:
+      - "127.0.0.1:8317:8317"
+    volumes:
+      - /home/ubuntu/cliproxy/config.yaml:/CLIProxyAPI/config.yaml
+      - /home/ubuntu/cliproxy/auths:/root/.cli-proxy-api
+      - /home/ubuntu/cliproxy/logs:/CLIProxyAPI/logs
+      - /home/ubuntu/cliproxy/plugins:/CLIProxyAPI/plugins
+    restart: unless-stopped

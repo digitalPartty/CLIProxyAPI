@@ -2,6 +2,7 @@
 package pluginapi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -233,7 +234,12 @@ type ModelInfo struct {
 	Thinking *ThinkingSupport
 	// UserDefined reports whether the model was provided by user configuration.
 	UserDefined bool
+	// SupportsDecisions declares that the executor accepts openai-decisions requests for this model.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
 }
+
+// GetSupportsDecisions lets hosts discover the declaration across SDK versions.
+func (m ModelInfo) GetSupportsDecisions() bool { return m.SupportsDecisions }
 
 // ThinkingSupport describes supported reasoning budget controls.
 type ThinkingSupport struct {
@@ -662,6 +668,15 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode is an optional machine-readable error code for the rejection (defaults to "auth_unavailable").
 	RejectCode string
+	// RejectHTTPStatus optionally sets the HTTP status code (400-599) returned to the client
+	// when Reject is true and Handled is true.
+	RejectHTTPStatus int
+	// RejectRetryAfterSeconds optionally sets a Retry-After delay in seconds when
+	// Reject is true and Handled is true.
+	RejectRetryAfterSeconds int
+	// RejectBody optionally carries a structured JSON object error body when
+	// Reject is true and Handled is true.
+	RejectBody json.RawMessage
 	// ExcludeCandidates optionally lists auth IDs to exclude for the current selection pass
 	// when the scheduler declines handling (Handled: false) or delegates to a built-in scheduler.
 	ExcludeCandidates []string
@@ -670,20 +685,26 @@ type SchedulerPickResponse struct {
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	type rawResponse struct {
-		AuthID               *string         `json:"AuthID"`
-		AltAuthID            *string         `json:"auth_id"`
-		DelegateBuiltin      *string         `json:"DelegateBuiltin"`
-		AltDelegate          *string         `json:"delegate_builtin"`
-		Handled              *bool           `json:"Handled"`
-		AltHandled           *bool           `json:"handled"`
-		Reject               *bool           `json:"Reject"`
-		AltReject            *bool           `json:"reject"`
-		RejectReason         *string         `json:"RejectReason"`
-		AltRejectReason      *string         `json:"reject_reason"`
-		RejectCode           *string         `json:"RejectCode"`
-		AltRejectCode        *string         `json:"reject_code"`
-		ExcludeCandidates    json.RawMessage `json:"ExcludeCandidates"`
-		AltExcludeCandidates json.RawMessage `json:"exclude_candidates"`
+		AuthID                     *string         `json:"AuthID"`
+		AltAuthID                  *string         `json:"auth_id"`
+		DelegateBuiltin            *string         `json:"DelegateBuiltin"`
+		AltDelegate                *string         `json:"delegate_builtin"`
+		Handled                    *bool           `json:"Handled"`
+		AltHandled                 *bool           `json:"handled"`
+		Reject                     *bool           `json:"Reject"`
+		AltReject                  *bool           `json:"reject"`
+		RejectReason               *string         `json:"RejectReason"`
+		AltRejectReason            *string         `json:"reject_reason"`
+		RejectCode                 *string         `json:"RejectCode"`
+		AltRejectCode              *string         `json:"reject_code"`
+		RejectHTTPStatus           *int            `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus        *int            `json:"reject_http_status"`
+		RejectRetryAfterSeconds    *int            `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfterSeconds *int            `json:"reject_retry_after_seconds"`
+		RejectBody                 json.RawMessage `json:"RejectBody"`
+		AltRejectBody              json.RawMessage `json:"reject_body"`
+		ExcludeCandidates          json.RawMessage `json:"ExcludeCandidates"`
+		AltExcludeCandidates       json.RawMessage `json:"exclude_candidates"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
@@ -719,6 +740,21 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
 	}
+	if raw.RejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.RejectHTTPStatus
+	} else if raw.AltRejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.AltRejectHTTPStatus
+	}
+	if raw.RejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.RejectRetryAfterSeconds
+	} else if raw.AltRejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfterSeconds
+	}
+	if len(raw.RejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody)
+	} else if len(raw.AltRejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody)
+	}
 	if len(raw.ExcludeCandidates) > 0 {
 		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)
 		if errExclude != nil {
@@ -733,6 +769,22 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.ExcludeCandidates = excluded
 	}
 	return nil
+}
+
+func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return nil
+	}
+	parsed := ojson.ParseBytes(trimmed)
+	if !parsed.IsObject() {
+		return nil
+	}
+	var compact bytes.Buffer
+	if errCompact := json.Compact(&compact, trimmed); errCompact == nil {
+		return json.RawMessage(compact.Bytes())
+	}
+	return json.RawMessage(bytes.Clone(trimmed))
 }
 
 func parseExcludeCandidatesJSON(raw []byte) ([]string, error) {
@@ -1383,6 +1435,54 @@ type UsageAttribution struct {
 	Source string `json:"source,omitempty"`
 }
 
+// UsageMeasurement reports an optional upstream-metered usage value
+// emitted by a plugin executor alongside standard token accounting.
+type UsageMeasurement struct {
+	// Name identifies the measurement (for example, "credits" or "workbuddy:credits").
+	// The host canonically namespaces measurements as "<pluginID>:<metric>".
+	Name string `json:"name"`
+	// Value is the finite numeric measurement value. A pointer preserves fractional
+	// values and distinguishes an explicit zero from a missing value.
+	Value *float64 `json:"value"`
+	// Unit optionally describes the measurement unit (for example, "credits", "requests", "seconds").
+	Unit string `json:"unit,omitempty"`
+}
+
+// Clone returns a deep copy of UsageMeasurement.
+func (m UsageMeasurement) Clone() UsageMeasurement {
+	var valPtr *float64
+	if m.Value != nil {
+		v := *m.Value
+		valPtr = &v
+	}
+	return UsageMeasurement{
+		Name:  m.Name,
+		Value: valPtr,
+		Unit:  m.Unit,
+	}
+}
+
+// CloneUsageMeasurements returns a deep copy of a slice of UsageMeasurement values.
+func CloneUsageMeasurements(items []UsageMeasurement) []UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]UsageMeasurement, len(items))
+	for i := range items {
+		out[i] = items[i].Clone()
+	}
+	return out
+}
+
+// UsageMeasurementsPtr returns a pointer to a cloned non-empty UsageMeasurement slice, or nil when empty.
+func UsageMeasurementsPtr(items []UsageMeasurement) *[]UsageMeasurement {
+	cloned := CloneUsageMeasurements(items)
+	if len(cloned) == 0 {
+		return nil
+	}
+	return &cloned
+}
+
 // ExecutorResponse returns a non-streaming executor result.
 type ExecutorResponse struct {
 	// Payload contains the raw response body.
@@ -1393,6 +1493,8 @@ type ExecutorResponse struct {
 	Metadata map[string]any
 	// Attribution reports optional upstream credential identity for usage tracking.
 	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	// UsageMeasurements reports optional upstream-metered usage values for this execution.
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamResponse returns a streaming executor result.
@@ -1403,6 +1505,8 @@ type ExecutorStreamResponse struct {
 	Chunks <-chan ExecutorStreamChunk
 	// Attribution reports optional upstream credential identity for usage tracking.
 	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	// UsageMeasurements reports optional upstream-metered usage values known when the stream starts.
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamChunk carries one streaming payload chunk or an error.
@@ -1411,6 +1515,9 @@ type ExecutorStreamChunk struct {
 	Payload []byte
 	// Err reports a stream error associated with this chunk.
 	Err error
+	// UsageMeasurements reports optional upstream-metered usage values observed with this chunk
+	// (including measurements known only at the end of a stream).
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // RequestTranslator converts canonical request payloads to another format.
@@ -2028,6 +2135,17 @@ type UsageDetail struct {
 	ImageOutputTokens *int64
 	// AudioOutputTokens is the optional audio output token count.
 	AudioOutputTokens *int64
+	// Measurements holds optional upstream-metered usage values reported alongside token accounting.
+	// Stored as a slice pointer so UsageDetail remains comparable.
+	Measurements *[]UsageMeasurement `json:"measurements,omitempty"`
+}
+
+// MeasurementSlice returns a deep copy of UsageDetail.Measurements when present.
+func (d UsageDetail) MeasurementSlice() []UsageMeasurement {
+	if d.Measurements == nil {
+		return nil
+	}
+	return CloneUsageMeasurements(*d.Measurements)
 }
 
 // QuotaProvider surfaces credential quota, balance, and billing information for management clients.

@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -802,14 +803,7 @@ func (t *antigravityCreditsRefreshTask) isActive() bool {
 	return t.ctx != nil && t.ctx.Err() == nil
 }
 
-type antigravityTokenRefreshData struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
-	requestedAt  time.Time
-}
+type antigravityTokenRefreshData = sdkauth.AntigravityGrant
 
 func antigravityAuthHasCredits(auth *cliproxyauth.Auth) bool {
 	ok, err := antigravityAuthHasCreditsRequired(context.Background(), auth)
@@ -1371,7 +1365,12 @@ func antigravityHasExplicitCreditsBalanceExhaustedReason(body []byte) bool {
 				continue
 			}
 			reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
-			if reason == "INSUFFICIENT_G1_CREDITS_BALANCE" || reason == "PREPAID_BALANCE_EXHAUSTED" {
+			switch reason {
+			case "INSUFFICIENT_G1_CREDITS_BALANCE",
+				"PREPAID_BALANCE_EXHAUSTED",
+				"PREPAID_BALANCE_EXCEEDED",
+				"INSUFFICIENT_CREDITS",
+				"CREDITS_EXHAUSTED":
 				return true
 			}
 		}
@@ -1519,7 +1518,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
 			return err
-		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
+		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) && !antigravityBodyHasNonValidationStrictDenial(body) {
 			err.validationRequired = true
 			err.credentialScoped = true
 		}
@@ -1977,7 +1976,7 @@ func (e *AntigravityExecutor) queueAntigravityCreditsRefresh(ctx context.Context
 		return
 	}
 
-	lifecycle := ctx
+	lifecycle := cliproxyexecutor.WithUpstreamAttemptTracker(cliproxyauth.DetachExecutionAuthRefresh(ctx))
 	var (
 		taskCtx       context.Context
 		cancelTask    context.CancelFunc
@@ -1990,7 +1989,7 @@ func (e *AntigravityExecutor) queueAntigravityCreditsRefresh(ctx context.Context
 		// execution-scoped request proxy overrides.
 		// taskCtx carries no timeout deadline so post-connection v1alpha quota
 		// probes are cancelled only on task superseding or shutdown.
-		lifecycle = detachedAntigravityCredentialContext(ctx)
+		lifecycle = detachedAntigravityCredentialContext(lifecycle)
 		taskCtx, cancelTask = context.WithCancel(lifecycle)
 		refreshCtx, cancelRefresh = context.WithTimeout(taskCtx, timeout)
 	} else {
@@ -2402,17 +2401,20 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	if reqCtx != nil {
 		// Credits balance refreshes are credential-scoped background probes;
 		// explicitly clearing the session ID prevents custom header expansion
-		// from touching a caller's pooled *gin.Context or leaking session IDs.
+		// from touching a caller's pooled *gin.Context or leaking session IDs,
+		// and installing an independent attempt tracker ensures background OAuth
+		// failures never taint a foreground request's UpstreamAttempted state.
 		reqCtx = util.WithSessionID(reqCtx, "")
 	} else {
 		reqCtx = context.Background()
 	}
+	reqCtx = cliproxyexecutor.WithUpstreamAttemptTracker(reqCtx)
 
 	// probeCtx has no timeout deadline for established v1alpha:fetchQuotaStatus
 	// connections and cancels only on task superseding or shutdown.
 	probeCtx := reqCtx
 	if task != nil && task.taskCtx != nil {
-		probeCtx = util.WithSessionID(task.taskCtx, "")
+		probeCtx = cliproxyexecutor.WithUpstreamAttemptTracker(util.WithSessionID(task.taskCtx, ""))
 	}
 
 	authID := strings.TrimSpace(auth.ID)
@@ -2522,12 +2524,12 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		token = metaStringValue(auth.Metadata, "access_token")
 	}
 	expiry, expiryKnown := auth.ExpirationTime()
-	fallbackNeedsToken := token == ""
-	if !fallbackNeedsToken && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(antigravityRequestTokenSafetyWindow)) {
-		fallbackNeedsToken = true
+	needsTokenRefresh := token == ""
+	if !needsTokenRefresh && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(cliproxyauth.RefreshPolicyForConfig(e.cfg).AntigravityRequestWindow())) {
+		needsTokenRefresh = true
 	}
-	if usedAICodeFallback && fallbackNeedsToken {
-		tokenCtx, cancelToken := context.WithTimeout(probeCtx, antigravityCreditsHintRefreshTimeout)
+	if needsTokenRefresh {
+		tokenCtx, cancelToken := context.WithTimeout(loadCtx, antigravityCreditsHintRefreshTimeout)
 		refreshedToken, _, _, errToken := e.ensureAccessTokenWithOptions(tokenCtx, auth, false)
 		cancelToken()
 		if errToken == nil && strings.TrimSpace(refreshedToken) != "" {
@@ -2535,7 +2537,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		} else {
 			tokenExpired := expiryKnown && !expiry.IsZero() && !antigravityNow().Before(expiry)
 			if token == "" || tokenExpired {
-				log.Debugf("antigravity executor: fallback loadCodeAssist token acquisition failed (expired=%v): %v", tokenExpired, errToken)
+				log.Debugf("antigravity executor: loadCodeAssist token acquisition failed (fallback=%v, expired=%v): %v", usedAICodeFallback, tokenExpired, errToken)
 				return nil
 			}
 		}

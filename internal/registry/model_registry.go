@@ -167,6 +167,8 @@ type ThinkingSupport struct {
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes declares client work modes, not ordered reasoning effort levels.
+	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
 }
 
 // ModelRegistration tracks a model's availability
@@ -369,7 +371,7 @@ func responsesWebSearchProviderPathSupport(provider string) *bool {
 	switch provider {
 	case "codex", "xai", "claude", "antigravity":
 		return boolPointer(true)
-	case "openai", "openai-compatibility", "gemini", "aistudio", "vertex", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "interactions", "gemini-interactions":
+	case "openai", "openai-compatibility", "gemini", "aistudio", "vertex", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "interactions", "gemini-interactions", "google-ultra":
 		return boolPointer(false)
 	default:
 		if strings.HasPrefix(provider, "openai-compatible-") {
@@ -500,13 +502,21 @@ func (r *ModelRegistry) RegisterClient(clientID, clientProvider string, models [
 // mutex. publish must be fast and must not call back into the registry or
 // block. The returned value reports whether the registration was applied.
 func (r *ModelRegistry) RegisterClientIfEpochCurrent(clientID, clientProvider string, expectedEpoch uint64, models []*ModelInfo, publish func() bool) bool {
+	return r.RegisterClientIfEpochCurrentWithCandidates(clientID, clientProvider, expectedEpoch, models, nil, publish)
+}
+
+// RegisterClientIfEpochCurrentWithCandidates registers a client's routable models and
+// records its pre-exclusion native model candidates for management discovery only if its
+// registration epoch still equals expectedEpoch and publish is non-nil. Passing empty models
+// with non-empty candidates unregisters routable models while retaining candidates.
+func (r *ModelRegistry) RegisterClientIfEpochCurrentWithCandidates(clientID, clientProvider string, expectedEpoch uint64, models, candidates []*ModelInfo, publish func() bool) bool {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	if r.clientEpochs[clientID] != expectedEpoch || publish == nil || !publish() {
 		return false
 	}
 	r.registerClientLocked(clientID, clientProvider, models, false)
-	r.setClientModelCandidatesLocked(clientID, clientProvider, nil)
+	r.setClientModelCandidatesLocked(clientID, clientProvider, candidates)
 	return true
 }
 
@@ -659,15 +669,11 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 
 	provider := strings.ToLower(clientProvider)
 	uniqueModelIDs := make([]string, 0, len(models))
-	rawModelIDs := make([]string, 0, len(models))
 	newModels := make(map[string]*ModelInfo, len(models))
-	newCounts := make(map[string]int, len(models))
 	for _, model := range models {
 		if model == nil || model.ID == "" {
 			continue
 		}
-		rawModelIDs = append(rawModelIDs, model.ID)
-		newCounts[model.ID]++
 		if _, exists := newModels[model.ID]; exists {
 			continue
 		}
@@ -704,11 +710,11 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 		// Pure addition normally has no prior metadata. Clear orphaned metadata
 		// and refresh its models before publishing the new catalog.
 		r.clearOrphanedClientModelInfosLocked(clientID)
-		for _, modelID := range rawModelIDs {
+		for _, modelID := range uniqueModelIDs {
 			model := newModels[modelID]
 			r.addModelRegistration(modelID, provider, model, now, clientID)
 		}
-		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
+		r.clientModels[clientID] = append([]string(nil), uniqueModelIDs...)
 		// Store client's own model infos
 		clientInfos := make(map[string]*ModelInfo, len(newModels))
 		for id, m := range newModels {
@@ -723,7 +729,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 		r.addClientWebSearchCountsLocked(clientID)
 		r.invalidateAvailableModelsCacheLocked()
 		r.triggerModelsRegistered(provider, clientID, models)
-		log.Debugf("Registered client %s from provider %s with %d models", clientID, clientProvider, len(rawModelIDs))
+		log.Debugf("Registered client %s from provider %s with %d models", clientID, clientProvider, len(uniqueModelIDs))
 		misc.LogCredentialSeparator()
 		return
 	}
@@ -742,34 +748,26 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 
 	removed := make([]string, 0)
 	for id := range oldCounts {
-		if newCounts[id] == 0 {
+		if _, exists := newModels[id]; !exists {
 			removed = append(removed, id)
 		}
 	}
 
 	// Handle provider change for overlapping models before modifications.
 	if providerChanged && oldProvider != "" {
-		for id, newCount := range newCounts {
-			if newCount == 0 {
+		for _, id := range uniqueModelIDs {
+			if oldCounts[id] == 0 {
 				continue
-			}
-			oldCount := oldCounts[id]
-			if oldCount == 0 {
-				continue
-			}
-			toRemove := newCount
-			if oldCount < toRemove {
-				toRemove = oldCount
 			}
 			if reg, ok := r.models[id]; ok && reg.Providers != nil {
 				if count, okProv := reg.Providers[oldProvider]; okProv {
-					if count <= toRemove {
+					if count <= 1 {
 						delete(reg.Providers, oldProvider)
 						if reg.InfoByProvider != nil {
 							delete(reg.InfoByProvider, oldProvider)
 						}
 					} else {
-						reg.Providers[oldProvider] = count - toRemove
+						reg.Providers[oldProvider] = count - 1
 						if reg.InfoByProvider != nil && reg.InfoByProvider[oldProvider] != nil {
 							reg.InfoByProvider[oldProvider].SupportsWebSearch = r.hasClientSupportingWebSearchLocked(id, oldProvider, clientID)
 						}
@@ -788,27 +786,18 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 	}
 
 	for id, oldCount := range oldCounts {
-		newCount := newCounts[id]
-		if newCount == 0 || oldCount <= newCount {
+		if _, exists := newModels[id]; !exists || oldCount <= 1 {
 			continue
 		}
-		overage := oldCount - newCount
+		overage := oldCount - 1
 		for i := 0; i < overage; i++ {
 			r.removeModelRegistration(clientID, id, oldProvider, now, preserveState && !providerChanged)
 		}
 	}
 
 	// Apply additions.
-	for id, newCount := range newCounts {
-		oldCount := oldCounts[id]
-		if newCount <= oldCount {
-			continue
-		}
-		model := newModels[id]
-		diff := newCount - oldCount
-		for i := 0; i < diff; i++ {
-			r.addModelRegistration(id, provider, model, now, clientID)
-		}
+	for _, id := range added {
+		r.addModelRegistration(id, provider, newModels[id], now, clientID)
 	}
 
 	// Update metadata for models that remain associated with the client.
@@ -847,17 +836,13 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 				if _, newlyAdded := addedSet[id]; newlyAdded {
 					continue
 				}
-				overlapCount := newCounts[id]
-				if oldCount := oldCounts[id]; oldCount < overlapCount {
-					overlapCount = oldCount
-				}
-				if overlapCount <= 0 {
+				if oldCounts[id] <= 0 {
 					continue
 				}
 				if reg.Providers == nil {
 					reg.Providers = make(map[string]int)
 				}
-				reg.Providers[provider] += overlapCount
+				reg.Providers[provider]++
 			}
 		}
 	}
@@ -866,9 +851,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 	// Retract this client's previous web-search contributions before rewriting
 	// clientModelInfos/clientProviders, then re-add them from the new state.
 	r.dropClientWebSearchCountsLocked(clientID)
-	if len(rawModelIDs) > 0 {
-		r.clientModels[clientID] = append([]string(nil), rawModelIDs...)
-	}
+	r.clientModels[clientID] = append([]string(nil), uniqueModelIDs...)
 	// Update client's own model infos
 	clientInfos := make(map[string]*ModelInfo, len(newModels))
 	for id, m := range newModels {
@@ -1013,9 +996,8 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	if model.Thinking != nil {
 		copyThinking := *model.Thinking
-		if len(model.Thinking.Levels) > 0 {
-			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
-		}
+		copyThinking.Levels = slices.Clone(model.Thinking.Levels)
+		copyThinking.Modes = slices.Clone(model.Thinking.Modes)
 		copyModel.Thinking = &copyThinking
 	}
 	if model.Config != nil {
